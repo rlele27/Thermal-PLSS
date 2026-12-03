@@ -76,6 +76,7 @@ s_2p = lookupR134a(vap, "P", P_2, "s");
 v_3 = lookupR134a(sat_liq, "P", P_2, "v");
 h_3 = lookupR134a(sat_liq, "P", P_2, "h");
 s_3 = lookupR134a(sat_liq, "P", P_2, "s");
+P_3 = P_2;                                  % condenser is isobaric: P_3 = P_2 (no line pressure drop modelled)
 
 % State 4: isenthalpic expansion to the evaporating pressure (two-phase)
 h_f1 = lookupR134a(sat_liq, "T", T_1, "h");
@@ -269,26 +270,28 @@ tev.springStrainMax   = 0.10;    % Working compression / free length (keeps the 
 
 % ---- Design point from the cycle model (baseline sweep point k0 = first T_dis) ----
 k0     = 1;
-P_e    = P_1*1e3;                                  % Pa  evaporator pressure
-P_c    = P_2(k0)*1e3;                              % Pa  condenser pressure
+% The valve sits between state 3 (inlet, saturated liquid) and state 4 (outlet, two-phase):
+P_c    = P_3(k0)*1e3;                              % Pa  valve inlet pressure  (state 3)
+P_e    = P_4(k0)*1e3;                              % Pa  valve outlet / evaporator pressure (state 4)
+T_e    = T_4(k0);                                  % K   evaporating saturation temperature (state 4)
 dP_v   = P_c - P_e;                                % Pa  pressure drop across the valve
-rho_cf = lookupR134a(sat_liq, "P", P_2(k0), "rho");% kg/m3 saturated-liquid density at P_c
+rho_cf = lookupR134a(sat_liq, "P", P_3(k0), "rho");% kg/m3 saturated-liquid density at the valve inlet
 mdot_d = tev.radiatorLoad_W/(q_cond(k0)*1e3);      % kg/s design flow (heat rejection / q_cond)
 Psat   = @(T) 1e3*lookupR134a(vap, "T", T, "P");   % Pa   saturation pressure (workbook table, vectorised)
 sqrt_rhoDP = sqrt(rho_cf*dP_v);
 
 % Saturation-curve slope at the evaporator temperature, analytic (Clausius-Clapeyron)
-h_fg = (lookupR134a(vap, "T", T_1, "h") - lookupR134a(sat_liq, "T", T_1, "h"))*1e3;   % J/kg
-v_fg =  lookupR134a(vap, "T", T_1, "v") - lookupR134a(sat_liq, "T", T_1, "v");        % m3/kg
-dPdT = h_fg/(T_1*v_fg);                            % Pa/K
+h_fg = (lookupR134a(vap, "T", T_e, "h") - lookupR134a(sat_liq, "T", T_e, "h"))*1e3;   % J/kg
+v_fg =  lookupR134a(vap, "T", T_e, "v") - lookupR134a(sat_liq, "T", T_e, "v");        % m3/kg
+dPdT = h_fg/(T_e*v_fg);                            % Pa/K
 
 % ---- Optimal superheat levels and the paper's lumped constants alpha, beta, delta ----
 SH_open = 4*tev.zeta_min^2*tev.evapGain_K_s*tev.tau_b_s;     % K  opening superheat (damping-limited minimum)
 SH_d    = tev.SSS_K + SH_open;                               % K  design-point superheat
-alpha   = Psat(T_1 + tev.SSS_K) - P_e;                       % Pa (P_b - P_e) at which the valve just opens
-Pb_d    = Psat(T_1 + SH_d) - P_e;                            % Pa (P_b - P_e) at the design point
+alpha   = Psat(T_e + tev.SSS_K) - P_e;                       % Pa (P_b - P_e) at which the valve just opens
+Pb_d    = Psat(T_e + SH_d) - P_e;                            % Pa (P_b - P_e) at the design point
 delta   = alpha + tev.reserve*(Pb_d - alpha);                % Pa (P_b - P_e) when fully open
-SH_fo   = lookupR134a(vap, "P", (P_e + delta)/1e3, "T") - T_1;   % K  full-open superheat
+SH_fo   = lookupR134a(vap, "P", (P_e + delta)/1e3, "T") - T_e;   % K  full-open superheat
 beta    = mdot_d/((Pb_d - alpha)*sqrt_rhoDP);                % Eq. 4a calibrated to the design flow
 if SH_open > 5 || SH_fo > 10 || tev.SSS_K < 3 || tev.SSS_K > 4
     warning("TEV:asercom", "Outside ASERCOM guidance: SSS %.1f K, opening %.2f K (<=5), full-open %.2f K (<=10).", ...
@@ -333,7 +336,7 @@ fprintf("      (use suctionProperties to re-run the cycle with superheated sucti
 % bulb lag tau_b, valve flow from Eq. 4a-c, compressor flow fixed at the design flow.
 K_SH   = tev.evapGain_K_s/mdot_d;                   % K/kg
 dist_K = 2;                                         % K step in sensed superheat at t = 0 (e.g. a load increase)
-mdot_v = @(SHb) beta*min(max(Psat(T_1 + SHb) - P_e - alpha, 0), delta - alpha)*sqrt_rhoDP;
+mdot_v = @(SHb) beta*min(max(Psat(T_e + SHb) - P_e - alpha, 0), delta - alpha)*sqrt_rhoDP;
 rhs    = @(t, y) [(SH_d - K_SH*y(2) + dist_K - y(1))/tev.tau_b_s; mdot_v(y(1)) - mdot_d];
 [t_sim, y_sim] = ode45(rhs, [0 600], [SH_d; 0], odeset("RelTol", 1e-8, "AbsTol", 1e-10));
 dev  = y_sim(:,1) - SH_d;
@@ -347,36 +350,37 @@ if numel(ipk) >= 2
 end
 
 % ---- TEV figure: steady characteristic (cf. paper Fig. 5) and load-step response ----
-% SH_grid = linspace(0, SH_fo + 3, 200).';
-% figV = figure("Name", "TEV design", "Color", "w", "Position", [100 100 1200 460]);
-% tlV  = tiledlayout(figV, 1, 2, "TileSpacing", "compact", "Padding", "compact");
-% title(tlV, sprintf("R134a TEV: k_s = %.1f N/mm, d_{diaphragm} = %.1f mm, free length %.1f mm", ...
-%     k_s/1e3, 1e3*d_dia, 1e3*x_free));
-% axV = nexttile(tlV);
-% plot(axV, SH_grid, mdot_v(SH_grid)/mdot_d, "-", "Color", cycleColor, "LineWidth", 2.2);
-% hold(axV, "on");
-% xline(axV, tev.SSS_K, ":", "SSS");
-% plot(axV, SH_d,  1,            "o", "MarkerFaceColor", cycleColor, "MarkerEdgeColor", "k");
-% plot(axV, SH_fo, tev.reserve,  "s", "MarkerFaceColor", cycleColor, "MarkerEdgeColor", "k");
-% text(axV, SH_d + 0.2,  0.92, "design", "FontSize", 10);
-% text(axV, SH_fo + 0.3, tev.reserve - 0.10, "full open", "FontSize", 10);
-% xlabel(axV, "Superheat at bulb T_b - T_{sat}(P_e) [K]");
-% ylabel(axV, "Valve flow / design flow [-]");
-% title(axV, "Steady characteristic (Eq. 4a-c)");
-% grid(axV, "on");
-% axV = nexttile(tlV);
-% yyaxis(axV, "left");
-% plot(axV, t_sim, y_sim(:,1), "-", "LineWidth", 2);
-% ylabel(axV, "Bulb superheat [K]");
-% hold(axV, "on");
-% yline(axV, SH_d, ":");
-% yyaxis(axV, "right");
-% plot(axV, t_sim, arrayfun(mdot_v, y_sim(:,1))/mdot_d, "-", "LineWidth", 1.6);
-% ylabel(axV, "Valve flow / design flow [-]");
-% xlabel(axV, "Time [s]");
-% title(axV, sprintf("%.0f K superheat step: \\zeta = %.2f (\\tau_b = %.0f s)", dist_K, zeta_design, tev.tau_b_s));
-% grid(axV, "on");
-% exportgraphics(figV, fullfile(fileparts(mfilename('fullpath')), "R134a_TEV_design.png"), "Resolution", 200);
+cycleColor = [0.00 0.35 0.75];                    % line colour for the valve plots
+SH_grid = linspace(0, SH_fo + 3, 200).';
+figV = figure("Name", "TEV design", "Color", "w", "Position", [100 100 1200 460]);
+tlV  = tiledlayout(figV, 1, 2, "TileSpacing", "compact", "Padding", "compact");
+title(tlV, sprintf("R134a TEV: k_s = %.1f N/mm, d_{diaphragm} = %.1f mm, free length %.1f mm", ...
+    k_s/1e3, 1e3*d_dia, 1e3*x_free));
+axV = nexttile(tlV);
+plot(axV, SH_grid, mdot_v(SH_grid)/mdot_d, "-", "Color", cycleColor, "LineWidth", 2.2);
+hold(axV, "on");
+xline(axV, tev.SSS_K, ":", "SSS");
+plot(axV, SH_d,  1,            "o", "MarkerFaceColor", cycleColor, "MarkerEdgeColor", "k");
+plot(axV, SH_fo, tev.reserve,  "s", "MarkerFaceColor", cycleColor, "MarkerEdgeColor", "k");
+text(axV, SH_d + 0.2,  0.92, "design", "FontSize", 10);
+text(axV, SH_fo + 0.3, tev.reserve - 0.10, "full open", "FontSize", 10);
+xlabel(axV, "Superheat at bulb T_b - T_{sat}(P_e) [K]");
+ylabel(axV, "Valve flow / design flow [-]");
+title(axV, "Steady characteristic (Eq. 4a-c)");
+grid(axV, "on");
+axV = nexttile(tlV);
+yyaxis(axV, "left");
+plot(axV, t_sim, y_sim(:,1), "-", "LineWidth", 2);
+ylabel(axV, "Bulb superheat [K]");
+hold(axV, "on");
+yline(axV, SH_d, ":");
+yyaxis(axV, "right");
+plot(axV, t_sim, arrayfun(mdot_v, y_sim(:,1))/mdot_d, "-", "LineWidth", 1.6);
+ylabel(axV, "Valve flow / design flow [-]");
+xlabel(axV, "Time [s]");
+title(axV, sprintf("%.0f K superheat step: \\zeta = %.2f (\\tau_b = %.0f s)", dist_K, zeta_design, tev.tau_b_s));
+grid(axV, "on");
+exportgraphics(figV, fullfile(fileparts(mfilename('fullpath')), "R134a_TEV_design.png"), "Resolution", 200);
 
 %% ========================= Local functions
 % (Local functions must stay at the END of a script file.)
