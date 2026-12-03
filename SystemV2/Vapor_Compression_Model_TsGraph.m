@@ -16,7 +16,7 @@ close all;
 
 %% Inputs
 T_low_C  = 5;                 % Evaporating (cold-side) saturation temperature [deg C]
-T_dis_C  = (42:2:62).';       % ACTUAL temperatures right after the compressor, state 2 [deg C]
+T_dis_C  = (46:2:62).';       % ACTUAL temperatures right after the compressor, state 2 [deg C]
 efficiency_compressor = 0.70; % Isentropic efficiency (value from the original model)
 nCurve   = 80;                % Points per plotted curve
 
@@ -230,6 +230,153 @@ cb.Label.String = "Compressor discharge temperature T_2 [°C]";
 if nT <= 12, cb.Ticks = T_dis_C; end
 
 exportgraphics(fig, fullfile(fileparts(mfilename('fullpath')), "R134a_cycle_sweep.png"), "Resolution", 200);
+
+%% ========================= Thermostatic expansion valve (TEV) design =========================
+% Model: Eames, Milazzo & Maidment, "Modelling thermostatic expansion valves",
+%        Int. J. Refrigeration 38 (2014) 189-197.  Straight-charged, internally equalised valve:
+%   P_b = P_sat(T_b)                                   liquid-charged bulb, same refrigerant (Sec. 4.1)
+%   mdot = beta*[(P_b - P_e) - alpha]*sqrt(rho_cf*(P_c - P_e)),   alpha <= P_b - P_e <= delta   (Eq. 4a)
+%   mdot = beta*[delta - alpha]*sqrt(rho_cf*(P_c - P_e)),         P_b - P_e >= delta              (Eq. 4b)
+%   mdot = 0,                                                     P_b - P_e <= alpha              (Eq. 4c)
+%   tau_b*dT_b/dt = T_e,sh - T_b,   tau_b = MC/(UA_b)                                             (Eq. 7)
+% Diaphragm force balance (Eq. 3) and port geometry A_v = pi*d*a = C2*(dx - dx_0):
+%   dx - dx_0 = (A_d/k_s)*[(P_b - P_e) - alpha]
+%   =>  alpha = k_s*dx_0/A_d,   beta = sqrt(2)*C_d*C2*A_d/k_s,   dx_max = (A_d/k_s)*(delta - alpha)
+% Only the compliance c = A_d/k_s enters the flow law, so k_s and A_d are fixed separately by a
+% force-margin requirement on A_d (friction deadband, port pressure force) -- see below.
+%
+% "Best temperature performance" is defined here as the LOWEST design-point suction superheat
+% SH_d = SSS + SH_open (best evaporator utilisation, lowest compressor-inlet temperature) that
+% still keeps the closed-loop superheat response damped (zeta >= zeta_min). The valve/bulb/evaporator
+% loop is reduced to  tau_b*s^2 + s + K = 0,  K = Gamma/SH_open,  zeta = 1/(2*sqrt(K*tau_b)),
+% so the optimum is closed-form:  SH_open = 4*zeta_min^2*Gamma*tau_b.
+
+% ---- Valve inputs (ASSUMPTIONS: replace with your hardware / evaporator data) ----
+tev.radiatorLoad_W    = 310;     % Heat rejection the design flow must deliver [W] (original model's first load)
+tev.SSS_K             = 3.0;     % Static superheat setting [K] (ASERCOM: 3-4 K; lowest allowed = best performance)
+tev.reserve           = 1.5;     % Full-open flow / design flow (paper/ASERCOM: up to 50 % reserve)
+tev.tau_b_s           = 20;      % Bulb time constant [s] (Broersen 1982 value quoted in the paper)
+tev.zeta_min          = 0.4;     % Minimum closed-loop damping ratio of the superheat response
+tev.evapGain_K_s      = 0.29;    % Gamma = (dSH/d dry-fraction)/(evaporator liquid fill time) [K/s].
+                                 %   Rough calibration to the paper's Fig. 7-8 reference case; REPLACE with your evaporator.
+tev.Cd                = 0.70;    % Orifice discharge coefficient
+tev.stroke_m          = 0.30e-3; % Allowed stem travel, closed -> full open [m]
+tev.seatHalfAngle_deg = 30;      % Pin/seat half-angle: gap a = dx*sin(angle)
+tev.friction_N        = 0.50;    % Stem/seal friction force [N]
+tev.deadband_K        = 0.25;    % Largest tolerable superheat deadband from friction [K]
+tev.portForceFraction = 0.05;    % Port pressure force must stay below this fraction of the preload force
+tev.springStrainMax   = 0.10;    % Working compression / free length (keeps the spring near-linear)
+
+% ---- Design point from the cycle model (baseline sweep point k0 = first T_dis) ----
+k0     = 1;
+P_e    = P_1*1e3;                                  % Pa  evaporator pressure
+P_c    = P_2(k0)*1e3;                              % Pa  condenser pressure
+dP_v   = P_c - P_e;                                % Pa  pressure drop across the valve
+rho_cf = lookupR134a(sat_liq, "P", P_2(k0), "rho");% kg/m3 saturated-liquid density at P_c
+mdot_d = tev.radiatorLoad_W/(q_cond(k0)*1e3);      % kg/s design flow (heat rejection / q_cond)
+Psat   = @(T) 1e3*lookupR134a(vap, "T", T, "P");   % Pa   saturation pressure (workbook table, vectorised)
+sqrt_rhoDP = sqrt(rho_cf*dP_v);
+
+% Saturation-curve slope at the evaporator temperature, analytic (Clausius-Clapeyron)
+h_fg = (lookupR134a(vap, "T", T_1, "h") - lookupR134a(sat_liq, "T", T_1, "h"))*1e3;   % J/kg
+v_fg =  lookupR134a(vap, "T", T_1, "v") - lookupR134a(sat_liq, "T", T_1, "v");        % m3/kg
+dPdT = h_fg/(T_1*v_fg);                            % Pa/K
+
+% ---- Optimal superheat levels and the paper's lumped constants alpha, beta, delta ----
+SH_open = 4*tev.zeta_min^2*tev.evapGain_K_s*tev.tau_b_s;     % K  opening superheat (damping-limited minimum)
+SH_d    = tev.SSS_K + SH_open;                               % K  design-point superheat
+alpha   = Psat(T_1 + tev.SSS_K) - P_e;                       % Pa (P_b - P_e) at which the valve just opens
+Pb_d    = Psat(T_1 + SH_d) - P_e;                            % Pa (P_b - P_e) at the design point
+delta   = alpha + tev.reserve*(Pb_d - alpha);                % Pa (P_b - P_e) when fully open
+SH_fo   = lookupR134a(vap, "P", (P_e + delta)/1e3, "T") - T_1;   % K  full-open superheat
+beta    = mdot_d/((Pb_d - alpha)*sqrt_rhoDP);                % Eq. 4a calibrated to the design flow
+if SH_open > 5 || SH_fo > 10 || tev.SSS_K < 3 || tev.SSS_K > 4
+    warning("TEV:asercom", "Outside ASERCOM guidance: SSS %.1f K, opening %.2f K (<=5), full-open %.2f K (<=10).", ...
+        tev.SSS_K, SH_open, SH_fo);
+end
+
+% ---- Physical valve parameters ----
+A_v_max = tev.reserve*mdot_d/(tev.Cd*sqrt(2*rho_cf*dP_v));   % m2 flow area when fully open
+C2      = A_v_max/tev.stroke_m;                              % m  dA_v/dx
+d_port  = C2/(pi*sind(tev.seatHalfAngle_deg));               % m  port diameter (A_v = pi*d*a, a = dx*sin(angle))
+c_comp  = tev.stroke_m/(delta - alpha);                      % m/Pa  A_d/k_s
+dx_0    = c_comp*alpha;                                      % m  spring compression at the closed position
+F_port  = dP_v*pi*d_port^2/4;                                % N  port pressure force on the stem
+A_d_fric = tev.friction_N/(dPdT*tev.deadband_K);             % m2 limits friction deadband
+A_d_port = F_port/(tev.portForceFraction*alpha);             % m2 keeps the neglected port force small
+A_d     = max(A_d_fric, A_d_port);                           % m2 smallest diaphragm meeting both
+d_dia   = sqrt(4*A_d/pi);                                    % m  effective diaphragm diameter
+k_s     = A_d/c_comp;                                        % N/m spring rate
+F_0     = alpha*A_d;                                         % N  preload force at the closed position
+x_free  = (dx_0 + tev.stroke_m)/tev.springStrainMax;         % m  spring free length x_o
+beta_chk = sqrt(2)*tev.Cd*C2*c_comp;                         % must equal beta
+
+fprintf("\n--- TEV design (Eames et al. 2014 model, R134a, %.0f W load, T_dis = %.0f °C) ---\n", ...
+    tev.radiatorLoad_W, T_dis_C(k0));
+fprintf("Design flow %.3f g/s, dP_valve %.1f kPa, rho_cf %.1f kg/m3, dP_sat/dT = %.3f kPa/K\n", ...
+    1e3*mdot_d, dP_v/1e3, rho_cf, dPdT/1e3);
+fprintf("Superheat: SSS %.2f K | opening %.2f K | design %.2f K | full-open %.2f K\n", ...
+    tev.SSS_K, SH_open, SH_d, SH_fo);
+fprintf("Lumped constants: alpha %.2f kPa, delta %.2f kPa, beta %.4e (check %.4e)\n", ...
+    alpha/1e3, delta/1e3, beta, beta_chk);
+fprintf("Port: d_port %.3f mm, A_v,max %.4f mm2, stroke %.3f mm\n", ...
+    1e3*d_port, 1e6*A_v_max, 1e3*tev.stroke_m);
+fprintf("Diaphragm: A_d %.1f mm2 -> effective diameter %.2f mm (friction sets %.1f mm2, port force %.1f mm2)\n", ...
+    1e6*A_d, 1e3*d_dia, 1e6*A_d_fric, 1e6*A_d_port);
+fprintf("Spring: k_s %.2f N/mm | preload %.2f N | dx_0 %.3f mm | free length %.2f mm | closed %.3f mm | full-open %.3f mm\n", ...
+    k_s/1e3, F_0, 1e3*dx_0, 1e3*x_free, 1e3*(x_free - dx_0), 1e3*(x_free - dx_0 - tev.stroke_m));
+fprintf("Note: the cycle above uses saturated vapor at state 1; this TEV holds %.1f K of suction superheat\n", SH_d);
+fprintf("      (use suctionProperties to re-run the cycle with superheated suction for a consistent loop).\n");
+
+% ---- Transient check: valve + bulb lag (Eq. 7) + evaporator liquid inventory (reduced loop) ----
+% Sensed superheat SH_s = SH_d - K_SH*M + dist  (inventory M [kg] above its design value lowers superheat),
+% bulb lag tau_b, valve flow from Eq. 4a-c, compressor flow fixed at the design flow.
+K_SH   = tev.evapGain_K_s/mdot_d;                   % K/kg
+dist_K = 2;                                         % K step in sensed superheat at t = 0 (e.g. a load increase)
+mdot_v = @(SHb) beta*min(max(Psat(T_1 + SHb) - P_e - alpha, 0), delta - alpha)*sqrt_rhoDP;
+rhs    = @(t, y) [(SH_d - K_SH*y(2) + dist_K - y(1))/tev.tau_b_s; mdot_v(y(1)) - mdot_d];
+[t_sim, y_sim] = ode45(rhs, [0 600], [SH_d; 0], odeset("RelTol", 1e-8, "AbsTol", 1e-10));
+dev  = y_sim(:,1) - SH_d;
+ipk  = find(dev(2:end-1) > dev(1:end-2) & dev(2:end-1) >= dev(3:end)) + 1;   % local maxima
+zeta_design = 1/(2*sqrt(tev.evapGain_K_s/SH_open*tev.tau_b_s));
+if numel(ipk) >= 2
+    logDec   = log(dev(ipk(1))/dev(ipk(2)));
+    zeta_sim = logDec/sqrt(4*pi^2 + logDec^2);
+    fprintf("Closed-loop damping: designed %.3f, simulated %.3f (peak superheat deviation %.2f K)\n", ...
+        zeta_design, zeta_sim, max(dev));
+end
+
+% ---- TEV figure: steady characteristic (cf. paper Fig. 5) and load-step response ----
+% SH_grid = linspace(0, SH_fo + 3, 200).';
+% figV = figure("Name", "TEV design", "Color", "w", "Position", [100 100 1200 460]);
+% tlV  = tiledlayout(figV, 1, 2, "TileSpacing", "compact", "Padding", "compact");
+% title(tlV, sprintf("R134a TEV: k_s = %.1f N/mm, d_{diaphragm} = %.1f mm, free length %.1f mm", ...
+%     k_s/1e3, 1e3*d_dia, 1e3*x_free));
+% axV = nexttile(tlV);
+% plot(axV, SH_grid, mdot_v(SH_grid)/mdot_d, "-", "Color", cycleColor, "LineWidth", 2.2);
+% hold(axV, "on");
+% xline(axV, tev.SSS_K, ":", "SSS");
+% plot(axV, SH_d,  1,            "o", "MarkerFaceColor", cycleColor, "MarkerEdgeColor", "k");
+% plot(axV, SH_fo, tev.reserve,  "s", "MarkerFaceColor", cycleColor, "MarkerEdgeColor", "k");
+% text(axV, SH_d + 0.2,  0.92, "design", "FontSize", 10);
+% text(axV, SH_fo + 0.3, tev.reserve - 0.10, "full open", "FontSize", 10);
+% xlabel(axV, "Superheat at bulb T_b - T_{sat}(P_e) [K]");
+% ylabel(axV, "Valve flow / design flow [-]");
+% title(axV, "Steady characteristic (Eq. 4a-c)");
+% grid(axV, "on");
+% axV = nexttile(tlV);
+% yyaxis(axV, "left");
+% plot(axV, t_sim, y_sim(:,1), "-", "LineWidth", 2);
+% ylabel(axV, "Bulb superheat [K]");
+% hold(axV, "on");
+% yline(axV, SH_d, ":");
+% yyaxis(axV, "right");
+% plot(axV, t_sim, arrayfun(mdot_v, y_sim(:,1))/mdot_d, "-", "LineWidth", 1.6);
+% ylabel(axV, "Valve flow / design flow [-]");
+% xlabel(axV, "Time [s]");
+% title(axV, sprintf("%.0f K superheat step: \\zeta = %.2f (\\tau_b = %.0f s)", dist_K, zeta_design, tev.tau_b_s));
+% grid(axV, "on");
+% exportgraphics(figV, fullfile(fileparts(mfilename('fullpath')), "R134a_TEV_design.png"), "Resolution", 200);
 
 %% ========================= Local functions
 % (Local functions must stay at the END of a script file.)
